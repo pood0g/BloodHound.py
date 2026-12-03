@@ -26,6 +26,8 @@ import threading
 import logging
 import traceback
 import codecs
+import time
+import calendar
 from impacket.dcerpc.v5.rpcrt import DCERPCException
 from bloodhound.enumeration.outputworker import OutputWorker
 from bloodhound.enumeration.memberships import MembershipEnumerator
@@ -41,7 +43,7 @@ class ComputerEnumerator(MembershipEnumerator):
     This class extends the MembershipEnumerator class just to inherit the
     membership lookup functions which are also needed for computers.
     """
-    def __init__(self, addomain, addc, collect, do_gc_lookup=True, computerfile="", exclude_dcs=False, resume_state=None):
+    def __init__(self, addomain, addc, collect, do_gc_lookup=True, computerfile="", exclude_dcs=False, resume_state=None, active_days=None):
         """
         Computer enumeration. Enumerates all computers in the given domain.
         Every domain enumerated will get its own instance of this class.
@@ -56,6 +58,7 @@ class ComputerEnumerator(MembershipEnumerator):
         self.collect = collect
         self.exclude_dcs = exclude_dcs
         self.resume_state = resume_state
+        self.active_days = active_days
         self._save_lock = threading.Lock()
         self._computers_since_save = 0
         if computerfile:
@@ -90,7 +93,15 @@ class ComputerEnumerator(MembershipEnumerator):
         results_worker.start()
         logging.info('Starting computer enumeration with %d workers', num_workers)
 
+        if self.active_days is not None:
+            cutoff = time.time() - (self.active_days * 86400)
+            logging.info('Active-days filter: only connecting to computers active since %d days ago',
+                         self.active_days)
+        else:
+            cutoff = None
+
         skipped = 0
+        stale_skipped = 0
         total = 0
         to_enumerate = []
         for _, computer in computers.items():
@@ -110,6 +121,21 @@ class ComputerEnumerator(MembershipEnumerator):
                 logging.debug('Skipping computer: %s (not allowlisted)', hostname)
                 continue
 
+            if cutoff is not None:
+                last_logon = ADUtils.get_entry_property(computer, 'lastLogonTimestamp', default=0)
+                if not isinstance(last_logon, int):
+                    try:
+                        last_logon = calendar.timegm(last_logon.timetuple())
+                    except (AttributeError, TypeError):
+                        last_logon = 0
+                else:
+                    if last_logon > 0:
+                        last_logon = ADUtils.win_timestamp_to_unix(last_logon)
+                if last_logon < cutoff:
+                    stale_skipped += 1
+                    logging.debug('Skipping stale computer: %s (last logon too old)', hostname)
+                    continue
+
             total += 1
             if self.resume_state and self.resume_state.is_computer_done(hostname):
                 skipped += 1
@@ -117,6 +143,8 @@ class ComputerEnumerator(MembershipEnumerator):
 
             to_enumerate.append((hostname, samname, computer))
 
+        if stale_skipped > 0:
+            logging.info('Skipped %d stale computers (no logon in last %d days)', stale_skipped, self.active_days)
         if skipped > 0:
             logging.info('Resuming: skipping %d already-completed computers, %d remaining', skipped, len(to_enumerate))
 
