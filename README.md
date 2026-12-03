@@ -133,4 +133,4 @@ After that you can run `bloodhound-ce-python` inside the container, all data wil
 ## Credits
 BloodHound.py was originally written by Dirk-jan Mollema, Edwin van Vliet and Matthijs Gielen from [Fox-IT (NCC Group)](https://fox-it.com/). BloodHound.py is currently maintained by Dirk-jan Mollema from [Outsider Security](https://outsidersecurity.nl). The implementation and data model is based on the original tool from [SpecterOps](https://specterops.io). Many thanks to everyone who contributed by testing, submitting issues and pull requests over the years.
 
-The SharpHound CE parity work in this branch was implemented with the assistance of Claude (Anthropic).
+100% of the SharpHound CE parity code in this branch was written by Claude (Anthropic) at the direction of pood0g. No human-written code was involved in these changes.
