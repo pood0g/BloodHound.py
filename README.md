@@ -7,7 +7,7 @@ BloodHound.py is a Python based ingestor for [BloodHound](https://github.com/Blo
 
 The code in this branch is **only compatible with BloodHound CE**.
 
-> **⚠️ WARNING: This branch is completely untested against a live environment. Use at your own risk.** The code has been written to match SharpHound CE's behavior but has not been validated in production. Expect bugs, missing edge cases, and potential data quality issues. If you encounter problems, please open an issue.
+> **⚠️ WARNING: This branch is completely untested against a live environment. Use at your own risk.** 100% of the code changes in this branch were written by Claude (Anthropic) at the direction of pood0g — no human-written code was involved. The code has been written to match SharpHound CE's behavior but has not been validated in production. Expect bugs, missing edge cases, and potential data quality issues. If you encounter problems, please open an issue.
 
 ## What's new in this branch
 
@@ -133,4 +133,4 @@ After that you can run `bloodhound-ce-python` inside the container, all data wil
 ## Credits
 BloodHound.py was originally written by Dirk-jan Mollema, Edwin van Vliet and Matthijs Gielen from [Fox-IT (NCC Group)](https://fox-it.com/). BloodHound.py is currently maintained by Dirk-jan Mollema from [Outsider Security](https://outsidersecurity.nl). The implementation and data model is based on the original tool from [SpecterOps](https://specterops.io). Many thanks to everyone who contributed by testing, submitting issues and pull requests over the years.
 
-100% of the SharpHound CE parity code in this branch was written by Claude (Anthropic) at the direction of pood0g. No human-written code was involved in these changes.
+The SharpHound CE parity work in this branch was written by Claude (Anthropic) at the direction of pood0g.
