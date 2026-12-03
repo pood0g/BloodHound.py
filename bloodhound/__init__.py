@@ -67,7 +67,7 @@ class BloodHound(object):
         self.ad.create_objectresolver(self.pdc)
 
 
-    def run(self, collect, num_workers=10, disable_pooling=False, timestamp="", computerfile="", cachefile=None, exclude_dcs=False, fileNamePrefix="", resume_state=None, active_days=None):
+    def run(self, collect, num_workers=10, disable_pooling=False, timestamp="", computerfile="", cachefile=None, exclude_dcs=False, fileNamePrefix="", resume_state=None, active_days=None, servers_only=False):
         start_time = time.time()
         if cachefile:
             self.ad.load_cachefile(cachefile)
@@ -108,7 +108,7 @@ class BloodHound(object):
         if do_computer_enum:
             # If we don't have a GC server, don't use it for deconflictation
             have_gc = len(self.ad.gcs()) > 0
-            computer_enum = ComputerEnumerator(self.ad, self.pdc, collect, do_gc_lookup=have_gc, computerfile=computerfile, exclude_dcs=exclude_dcs, resume_state=resume_state, active_days=active_days)
+            computer_enum = ComputerEnumerator(self.ad, self.pdc, collect, do_gc_lookup=have_gc, computerfile=computerfile, exclude_dcs=exclude_dcs, resume_state=resume_state, active_days=active_days, servers_only=servers_only)
             computer_enum.enumerate_computers(self.ad.computers, num_workers=num_workers, timestamp=timestamp, fileNamePrefix=fileNamePrefix)
         if resume_state:
             resume_state.save()
@@ -396,6 +396,9 @@ def main():
                         metavar='DAYS',
                         help='Only connect to computers that logged in within the last N days '
                              '(based on lastLogonTimestamp). Skips stale hosts to save time.')
+    coopts.add_argument('--servers-only',
+                        action='store_true',
+                        help='Only connect to server operating systems (skips workstations)')
 
     args = parser.parse_args()
     logging.info('BloodHound.py for BloodHound Community Edition')
@@ -536,7 +539,8 @@ def main():
                    exclude_dcs=args.exclude_dcs,
                    fileNamePrefix=args.outputprefix,
                    resume_state=resume_state,
-                   active_days=args.active_days)
+                   active_days=args.active_days,
+                   servers_only=args.servers_only)
 
     for domain_name in extra_domains:
         logging.info('Enumerating additional domain: %s', domain_name)
@@ -562,7 +566,8 @@ def main():
                          cachefile=None,
                          exclude_dcs=args.exclude_dcs,
                          fileNamePrefix=domain_prefix,
-                         active_days=args.active_days)
+                         active_days=args.active_days,
+                         servers_only=args.servers_only)
         except Exception as e:
             logging.warning('Failed to enumerate domain %s: %s', domain_name, e)
             continue

@@ -43,7 +43,7 @@ class ComputerEnumerator(MembershipEnumerator):
     This class extends the MembershipEnumerator class just to inherit the
     membership lookup functions which are also needed for computers.
     """
-    def __init__(self, addomain, addc, collect, do_gc_lookup=True, computerfile="", exclude_dcs=False, resume_state=None, active_days=None):
+    def __init__(self, addomain, addc, collect, do_gc_lookup=True, computerfile="", exclude_dcs=False, resume_state=None, active_days=None, servers_only=False):
         """
         Computer enumeration. Enumerates all computers in the given domain.
         Every domain enumerated will get its own instance of this class.
@@ -59,6 +59,7 @@ class ComputerEnumerator(MembershipEnumerator):
         self.exclude_dcs = exclude_dcs
         self.resume_state = resume_state
         self.active_days = active_days
+        self.servers_only = servers_only
         self._save_lock = threading.Lock()
         self._computers_since_save = 0
         if computerfile:
@@ -100,8 +101,12 @@ class ComputerEnumerator(MembershipEnumerator):
         else:
             cutoff = None
 
+        if self.servers_only:
+            logging.info('Servers-only filter: skipping workstation operating systems')
+
         skipped = 0
         stale_skipped = 0
+        workstation_skipped = 0
         total = 0
         to_enumerate = []
         for _, computer in computers.items():
@@ -136,6 +141,13 @@ class ComputerEnumerator(MembershipEnumerator):
                     logging.debug('Skipping stale computer: %s (last logon too old)', hostname)
                     continue
 
+            if self.servers_only:
+                os_value = ADUtils.get_entry_property(computer, 'operatingSystem', default='')
+                if 'server' not in os_value.lower():
+                    workstation_skipped += 1
+                    logging.debug('Skipping workstation: %s (OS: %s)', hostname, os_value)
+                    continue
+
             total += 1
             if self.resume_state and self.resume_state.is_computer_done(hostname):
                 skipped += 1
@@ -145,6 +157,8 @@ class ComputerEnumerator(MembershipEnumerator):
 
         if stale_skipped > 0:
             logging.info('Skipped %d stale computers (no logon in last %d days)', stale_skipped, self.active_days)
+        if workstation_skipped > 0:
+            logging.info('Skipped %d workstations (servers-only mode)', workstation_skipped)
         if skipped > 0:
             logging.info('Resuming: skipping %d already-completed computers, %d remaining', skipped, len(to_enumerate))
 
