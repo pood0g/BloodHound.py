@@ -426,7 +426,7 @@ class ADDC(ADComputer):
     def get_groups(self, include_properties=False, acl=False):
         properties = ['distinguishedName', 'samaccountname', 'samaccounttype', 'objectsid', 'member']
         if include_properties:
-            properties += ['adminCount', 'description', 'whencreated']
+            properties += ['adminCount', 'description', 'whencreated', 'groupType', 'sIDHistory']
         if acl:
             properties += ['nTSecurityDescriptor']
         entries = self.search('(objectClass=group)',
@@ -436,7 +436,7 @@ class ADDC(ADComputer):
         return entries
 
     def get_gpos(self, include_properties=False, acl=False):
-        properties = ['distinguishedName', 'name', 'objectGUID', 'gPCFileSysPath', 'displayName']
+        properties = ['distinguishedName', 'name', 'objectGUID', 'gPCFileSysPath', 'displayName', 'flags']
         if include_properties:
             properties += ['description', 'whencreated']
         if acl:
@@ -483,7 +483,8 @@ class ADDC(ADComputer):
             properties += ['servicePrincipalName', 'userAccountControl', 'displayName',
                            'lastLogon', 'lastLogonTimestamp', 'pwdLastSet', 'mail', 'title', 'homeDirectory',
                            'description', 'userPassword', 'adminCount', 'msDS-AllowedToDelegateTo', 'sIDHistory',
-                           'whencreated', 'unicodepwd', 'scriptpath']
+                           'whencreated', 'unicodepwd', 'scriptpath', 'profilePath',
+                           'msSFU30Password', 'msDS-SupportedEncryptionTypes']
             if 'unixuserpassword' in self.objecttype_guid_map:
                 properties.append('unixuserpassword')
         if acl:
@@ -524,8 +525,8 @@ class ADDC(ADComputer):
         if include_properties:
             properties += ['servicePrincipalName', 'msDS-AllowedToDelegateTo', 'sIDHistory', 'whencreated',
                            'lastLogon', 'lastLogonTimestamp', 'pwdLastSet', 'operatingSystem', 'description',
-                           'operatingSystemServicePack', 'operatingSystemVersion']
-            # Difference between guid map which maps the lowercase schema object name and the property name itself
+                           'operatingSystemServicePack', 'operatingSystemVersion', 'adminCount',
+                           'mail', 'msDS-SupportedEncryptionTypes', 'msds-hostserviceaccount']
             if 'ms-DS-Allowed-To-Act-On-Behalf-Of-Other-Identity'.lower() in self.objecttype_guid_map:
                 properties.append('msDS-AllowedToActOnBehalfOfOtherIdentity')
             if self.ad.has_laps:
@@ -616,6 +617,138 @@ class ADDC(ADComputer):
                               attributes=['flatName', 'name', 'securityIdentifier', 'trustAttributes', 'trustDirection', 'trustType'],
                               generator=True)
         return entries
+
+    def get_adminsdholder_hash(self):
+        import hashlib
+        search_base = 'CN=AdminSDHolder,CN=System,%s' % self.ad.root_dn
+        try:
+            entries = self.search('(objectClass=*)',
+                                  attributes=['nTSecurityDescriptor'],
+                                  search_base=search_base,
+                                  generator=False,
+                                  query_sd=True)
+            if entries and len(entries) > 0:
+                sd_raw = entries[0]['raw_attributes'].get('nTSecurityDescriptor', [None])[0]
+                if sd_raw:
+                    return hashlib.sha256(sd_raw).hexdigest()
+        except Exception as e:
+            logging.debug('Could not fetch AdminSDHolder: %s', str(e))
+        return None
+
+    def get_configuration_nc(self):
+        try:
+            return self.ldap.server.info.other['configurationNamingContext'][0]
+        except (KeyError, IndexError):
+            return None
+
+    def get_root_cas(self, acl=False):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Certification Authorities,CN=Public Key Services,CN=Services,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'cACertificate', 'objectSid',
+                       'whencreated', 'description']
+        if acl:
+            properties.append('nTSecurityDescriptor')
+        return self.search('(objectClass=certificationAuthority)',
+                           properties, search_base=search_base, generator=True, query_sd=acl)
+
+    def get_aiacas(self, acl=False):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=AIA,CN=Public Key Services,CN=Services,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'cACertificate',
+                       'crossCertificatePair', 'whencreated', 'description']
+        if acl:
+            properties.append('nTSecurityDescriptor')
+        return self.search('(objectClass=certificationAuthority)',
+                           properties, search_base=search_base, generator=True, query_sd=acl)
+
+    def get_ntauthstores(self, acl=False):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Public Key Services,CN=Services,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'objectSid',
+                       'whencreated', 'description']
+        if acl:
+            properties.append('nTSecurityDescriptor')
+        return self.search('(cn=NTAuthCertificates)',
+                           properties, search_base=search_base, generator=True, query_sd=acl)
+
+    def get_enterprise_cas(self, acl=False):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Enrollment Services,CN=Public Key Services,CN=Services,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'dNSHostName',
+                       'cACertificate', 'certificateTemplates', 'flags',
+                       'whencreated', 'description']
+        if acl:
+            properties.append('nTSecurityDescriptor')
+        return self.search('(objectClass=pKIEnrollmentService)',
+                           properties, search_base=search_base, generator=True, query_sd=acl)
+
+    def get_cert_templates(self, acl=False):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Certificate Templates,CN=Public Key Services,CN=Services,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'displayName',
+                       'pKIExpirationPeriod', 'pKIOverlapPeriod', 'msPKI-Template-Schema-Version',
+                       'msPKI-Certificate-Name-Flag', 'msPKI-Enrollment-Flag',
+                       'msPKI-Private-Key-Flag', 'pKIExtendedKeyUsage',
+                       'msPKI-Certificate-Application-Policy', 'msPKI-RA-Application-Policies',
+                       'msPKI-RA-Policies', 'msPKI-Cert-Template-OID',
+                       'whencreated', 'description']
+        if acl:
+            properties.append('nTSecurityDescriptor')
+        return self.search('(objectClass=pKICertificateTemplate)',
+                           properties, search_base=search_base, generator=True, query_sd=acl)
+
+    def get_issuance_policies(self, acl=False):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=OID,CN=Public Key Services,CN=Services,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'displayName',
+                       'msPKI-Cert-Template-OID', 'msDS-OIDToGroupLink',
+                       'whencreated', 'description']
+        if acl:
+            properties.append('nTSecurityDescriptor')
+        return self.search('(objectClass=msPKI-Enterprise-Oid)',
+                           properties, search_base=search_base, generator=True, query_sd=acl)
+
+    def get_sites(self):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Sites,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'gPLink', 'gPOptions',
+                       'whencreated', 'description']
+        return self.search('(objectClass=site)',
+                           properties, search_base=search_base, generator=True)
+
+    def get_site_servers(self):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Sites,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'dNSHostName',
+                       'serverReference', 'whencreated', 'description']
+        return self.search('(objectClass=server)',
+                           properties, search_base=search_base, generator=True)
+
+    def get_site_subnets(self):
+        config_nc = self.get_configuration_nc()
+        if not config_nc:
+            return []
+        search_base = 'CN=Subnets,CN=Sites,%s' % config_nc
+        properties = ['distinguishedName', 'name', 'objectGUID', 'siteObject',
+                       'whencreated', 'description']
+        return self.search('(objectClass=subnet)',
+                           properties, search_base=search_base, generator=True)
 
     def prefetch_info(self, props=False, acls=False, cache_computers=False):
         self.get_objecttype()

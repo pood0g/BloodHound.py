@@ -31,6 +31,7 @@ from bloodhound.ad.computer import ADComputer
 from bloodhound.ad.structures import LDAP_SID
 from bloodhound.enumeration.acls import AclEnumerator, parse_binary_acl
 from bloodhound.enumeration.outputworker import OutputWorker
+from bloodhound.enumeration.gpolocalgroup import GPOLocalGroupProcessor
 
 class MembershipEnumerator(object):
     """
@@ -50,6 +51,21 @@ class MembershipEnumerator(object):
         self.aclenumerator = AclEnumerator(addomain, addc, collect)
         self.aceresolver = AceResolver(addomain, addomain.objectresolver)
         self.result_q = None
+        self._adminsdholder_hash = None
+        self._adminsdholder_fetched = False
+        self.gpo_processor = GPOLocalGroupProcessor(addomain, addc) if 'gpolocalgroup' in collect else None
+
+    @property
+    def adminsdholder_hash(self):
+        if not self._adminsdholder_fetched:
+            self._adminsdholder_fetched = True
+            try:
+                self._adminsdholder_hash = self.addc.get_adminsdholder_hash()
+                if self._adminsdholder_hash:
+                    logging.debug('AdminSDHolder hash: %s', self._adminsdholder_hash)
+            except Exception as e:
+                logging.debug('Could not get AdminSDHolder hash: %s', str(e))
+        return self._adminsdholder_hash
 
     def get_membership(self, member):
         """
@@ -57,6 +73,18 @@ class MembershipEnumerator(object):
         Moved to addomain logic since we need DN resolving in other files
         """
         return self.addomain.get_dn_from_cache_or_ldap(member)
+
+    def get_contained_by(self, dn):
+        if not dn:
+            return None
+        parts = dn.split(',', 1)
+        if len(parts) < 2:
+            return None
+        parent_dn = parts[1]
+        resolved = self.addomain.get_dn_from_cache_or_ldap(parent_dn)
+        if resolved:
+            return resolved
+        return None
 
     @staticmethod
     def get_primary_membership(entry):
@@ -76,9 +104,8 @@ class MembershipEnumerator(object):
         Resolve properties for user objects
         """
         props = user['Properties']
-        # print entry
-        # Is user enabled? Checked by seeing if the UAC flag 2 (ACCOUNT_DISABLED) is not set
-        props['enabled'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 2 == 0
+        uac = ADUtils.get_entry_property(entry, 'userAccountControl', default=0)
+        props['enabled'] = uac & 2 == 0
         props['lastlogon'] = ADUtils.win_timestamp_to_unix(
             ADUtils.get_entry_property(entry, 'lastLogon', default=-1, raw=True)
         )
@@ -90,9 +117,17 @@ class MembershipEnumerator(object):
         props['pwdlastset'] = ADUtils.win_timestamp_to_unix(
             ADUtils.get_entry_property(entry, 'pwdLastSet', default=-1, raw=True)
         )
-        props['dontreqpreauth'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00400000 == 0x00400000
-        props['pwdneverexpires'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00010000 == 0x00010000
-        props['sensitive'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00100000 == 0x00100000
+        props['dontreqpreauth'] = uac & 0x00400000 == 0x00400000
+        props['pwdneverexpires'] = uac & 0x00010000 == 0x00010000
+        props['sensitive'] = uac & 0x00100000 == 0x00100000
+        props['smartcardrequired'] = uac & 0x00040000 == 0x00040000
+        props['encryptedtextpwdallowed'] = uac & 0x00000080 == 0x00000080
+        props['usedeskeyonly'] = uac & 0x00200000 == 0x00200000
+        props['logonscriptenabled'] = uac & 0x00000001 == 0x00000001
+        props['lockedout'] = uac & 0x00000010 == 0x00000010
+        props['passwordcantchange'] = uac & 0x00000040 == 0x00000040
+        props['passwordexpired'] = uac & 0x00800000 == 0x00800000
+        props['useraccountcontrol'] = uac
         props['serviceprincipalnames'] = ADUtils.get_entry_property(entry, 'servicePrincipalName', [])
         props['hasspn'] = len(props['serviceprincipalnames']) > 0
         props['displayname'] = ADUtils.get_entry_property(entry, 'displayName')
@@ -105,7 +140,6 @@ class MembershipEnumerator(object):
         if len(ADUtils.get_entry_property(entry, 'msDS-AllowedToDelegateTo', [])) > 0:
             props['allowedtodelegate'] = ADUtils.get_entry_property(entry, 'msDS-AllowedToDelegateTo', [])
         props['sidhistory'] = [LDAP_SID(bsid).formatCanonical() for bsid in ADUtils.get_entry_property(entry, 'sIDHistory', [])]
-        # v4 props
         whencreated = ADUtils.get_entry_property(entry, 'whencreated', default=0)
         if isinstance(whencreated, int):
             props['whencreated'] = whencreated
@@ -114,10 +148,17 @@ class MembershipEnumerator(object):
         props['unixpassword'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'unixuserpassword'))
         props['unicodepassword'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'unicodepwd'))
         props['logonscript'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'scriptpath'))
+        props['profilepath'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'profilePath'))
         props['samaccountname'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'sAMAccountName'))
-        # Non-default schema?
-        # props['sfupassword'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'msSFU30Password'))
-        props['sfupassword'] = None
+        props['sfupassword'] = ADUtils.ensure_string(ADUtils.get_entry_property(entry, 'msSFU30Password'))
+        props['supportedencryptiontypes'] = ADUtils.convert_encryption_types(
+            ADUtils.get_entry_property(entry, 'msDS-SupportedEncryptionTypes', default=None)
+        )
+        props['objectclass'] = ADUtils.get_objectclass(entry)
+        guid = ADUtils.get_object_guid(entry)
+        if guid:
+            props['objectguid'] = guid
+        props['aadobjectid'] = ADUtils.get_entry_property(entry, 'msDS-AzureADObjectId')
 
     def enumerate_users(self, timestamp="", fileNamePrefix=""):
         if (fileNamePrefix != None):
@@ -202,6 +243,32 @@ class MembershipEnumerator(object):
                     for historysid in user['Properties']['sidhistory']:
                         user['HasSIDHistory'].append(self.aceresolver.resolve_sid(historysid))
 
+            # SPNTargets - parse MSSQLSvc SPNs
+            if 'spntargets' in self.collect:
+                for spn in ADUtils.get_entry_property(entry, 'servicePrincipalName', []):
+                    if '@' in spn:
+                        continue
+                    if 'mssqlsvc' in spn.lower():
+                        port = 1433
+                        if ':' in spn:
+                            try:
+                                port = int(spn.split(':')[1])
+                            except (ValueError, IndexError):
+                                port = 1433
+                        try:
+                            target_host = spn.split('/')[1].split(':')[0]
+                        except IndexError:
+                            continue
+                        try:
+                            target_sid = self.addomain.computersidcache.get(target_host.lower())
+                            user['SPNTargets'].append({
+                                'ComputerSID': target_sid,
+                                'Port': port,
+                                'Service': 'SQLAdmin'
+                            })
+                        except KeyError:
+                            logging.debug('Could not resolve SPN target host: %s', target_host)
+
             # If this is a GMSA, process it's ACL. We don't bother with threads/processes here
             # since these accounts shouldn't be that common and neither should they have very complex
             # DACLs which control who can read their password
@@ -215,15 +282,14 @@ class MembershipEnumerator(object):
             }
             self.addomain.dncache[entry['dn'].upper()] = linkentry
 
-            # If we are enumerating ACLs, we break out of the loop here
-            # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
+            if 'container' in self.collect:
+                user['ContainedBy'] = self.get_contained_by(ADUtils.get_entry_property(entry, 'distinguishedName'))
+
             if acl:
                 if self.disable_pooling:
-                    # Debug mode, don't run this pooled since it hides exceptions
-                    self.process_acldata(parse_binary_acl(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
+                    self.process_acldata(parse_binary_acl(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map, self.adminsdholder_hash))
                 else:
-                    # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
-                    self.aclenumerator.pool.apply_async(parse_binary_acl, args=(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+                    self.aclenumerator.pool.apply_async(parse_binary_acl, args=(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map, self.adminsdholder_hash), callback=self.process_acldata)
             else:
                 # Write it to the queue -> write to file in separate thread
                 # this is solely for consistency with acl parsing, the performance improvement is probably minimal
@@ -294,6 +360,7 @@ class MembershipEnumerator(object):
                 "ContainedBy": None,
                 "Members": [],
                 "Aces": [],
+                "HasSIDHistory": [],
                 "IsDeleted": ADUtils.get_entry_property(entry, 'isDeleted', default=False)
             }
             if sid in ADUtils.WELLKNOWN_SIDS:
@@ -308,6 +375,28 @@ class MembershipEnumerator(object):
                     group['Properties']['whencreated'] = whencreated
                 else:
                     group['Properties']['whencreated'] = calendar.timegm(whencreated.timetuple())
+                group_type = ADUtils.get_entry_property(entry, 'groupType', default=0)
+                try:
+                    group_type = int(group_type)
+                except (TypeError, ValueError):
+                    group_type = 0
+                if group_type & 0x00000002:
+                    group['Properties']['groupscope'] = 'Global'
+                elif group_type & 0x00000004:
+                    group['Properties']['groupscope'] = 'DomainLocal'
+                elif group_type & 0x00000008:
+                    group['Properties']['groupscope'] = 'Universal'
+                else:
+                    group['Properties']['groupscope'] = 'Unknown'
+                sidhistory = [LDAP_SID(bsid).formatCanonical() for bsid in ADUtils.get_entry_property(entry, 'sIDHistory', [])]
+                group['Properties']['sidhistory'] = sidhistory
+                for historysid in sidhistory:
+                    group['HasSIDHistory'].append(self.aceresolver.resolve_sid(historysid))
+                group['Properties']['objectclass'] = ADUtils.get_objectclass(entry)
+                guid = ADUtils.get_object_guid(entry)
+                if guid:
+                    group['Properties']['objectguid'] = guid
+                group['Properties']['aadobjectid'] = ADUtils.get_entry_property(entry, 'msDS-AzureADObjectId')
 
             for member in entry['attributes']['member']:
                 resolved_member = self.get_membership(member)
@@ -324,15 +413,14 @@ class MembershipEnumerator(object):
             }
             self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
 
-            # If we are enumerating ACLs, we break out of the loop here
-            # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
+            if 'container' in self.collect:
+                group['ContainedBy'] = self.get_contained_by(ADUtils.get_entry_property(entry, 'distinguishedName'))
+
             if acl:
                 if self.disable_pooling:
-                    # Debug mode, don't run this pooled since it hides exceptions
-                    self.process_acldata(parse_binary_acl(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
+                    self.process_acldata(parse_binary_acl(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map, self.adminsdholder_hash))
                 else:
-                    # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
-                    self.aclenumerator.pool.apply_async(parse_binary_acl, args=(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+                    self.aclenumerator.pool.apply_async(parse_binary_acl, args=(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map, self.adminsdholder_hash), callback=self.process_acldata)
             else:
                 # Write it to the queue -> write to file in separate thread
                 # this is solely for consistency with acl parsing, the performance improvement is probably minimal
@@ -393,15 +481,14 @@ class MembershipEnumerator(object):
             cobject.primarygroup = MembershipEnumerator.get_primary_membership(entry)
             computer = cobject.get_bloodhound_data(entry, self.collect, skip_acl=True)
 
-            # If we are enumerating ACLs, we break out of the loop here
-            # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
+            if 'container' in self.collect:
+                computer['ContainedBy'] = self.get_contained_by(ADUtils.get_entry_property(entry, 'distinguishedName'))
+
             if acl:
                 if self.disable_pooling:
-                    # Debug mode, don't run this pooled since it hides exceptions
-                    self.process_acldata(parse_binary_acl(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
+                    self.process_acldata(parse_binary_acl(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map, self.adminsdholder_hash))
                 else:
-                    # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
-                    self.aclenumerator.pool.apply_async(parse_binary_acl, args=(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+                    self.aclenumerator.pool.apply_async(parse_binary_acl, args=(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map, self.adminsdholder_hash), callback=self.process_acldata)
             else:
                 # Write it to the queue -> write to file in separate thread
                 # this is solely for consistency with acl parsing, the performance improvement is probably minimal
@@ -463,6 +550,8 @@ class MembershipEnumerator(object):
                 "Aces": [],
             }
             
+            gpo['Properties']['gpostatus'] = ADUtils.get_entry_property(entry, 'flags', '')
+            gpo['Properties']['objectclass'] = ADUtils.get_objectclass(entry)
             if with_properties:
                 gpo["Properties"]["description"] = ADUtils.get_entry_property(entry, 'description', '')
                 whencreated = ADUtils.get_entry_property(entry, 'whencreated', default=0)
@@ -478,11 +567,11 @@ class MembershipEnumerator(object):
             }
             self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
 
-            # If we are enumerating ACLs, we break out of the loop here
-            # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
+            if 'container' in self.collect:
+                gpo['ContainedBy'] = self.get_contained_by(ADUtils.get_entry_property(entry, 'distinguishedName'))
+
             if acl:
                 if self.disable_pooling:
-                    # Debug mode, don't run this pooled since it hides exceptions
                     self.process_acldata(parse_binary_acl(gpo, 'gpo', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
                 else:
                     # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
@@ -547,6 +636,7 @@ class MembershipEnumerator(object):
                 },
                 "IsDeleted": False,
                 "IsACLProtected": False,
+                "InheritanceHashes": [],
                 "Aces": [],
                 "Links": [],
                 "ChildObjects": [],
@@ -559,18 +649,19 @@ class MembershipEnumerator(object):
                 },
             }
 
-            
             if with_properties:
                 ou["Properties"]["description"] = ADUtils.get_entry_property(entry, 'description')
+                ou['Properties']['objectclass'] = ADUtils.get_objectclass(entry)
                 whencreated = ADUtils.get_entry_property(entry, 'whencreated', default=0)
                 if isinstance(whencreated, int):
                     ou['Properties']['whencreated'] = whencreated
                 else:
                     ou['Properties']['whencreated'] = calendar.timegm(whencreated.timetuple())
-            
+
+            ou['ContainedBy'] = self.get_contained_by(ADUtils.get_entry_property(entry, 'distinguishedName'))
+
             for childentry in self.addc.get_childobjects(ou["Properties"]["distinguishedname"]):
                 resolved_childentry = ADUtils.resolve_ad_entry(childentry)
-                # Skip children with empty ID because it breaks ingestion
                 if not resolved_childentry['objectid']:
                     continue
                 out_object = {
@@ -591,18 +682,25 @@ class MembershipEnumerator(object):
                     except TypeError:
                         logging.warning('Could not resolve GPO link to {0}'.format(gplink_dn))
             
-            # Create cache entry for links
+            if 'gpolocalgroup' in self.collect:
+                gplink_str = ADUtils.get_entry_property(entry, 'gPLink', '')
+                if gplink_str and self.gpo_processor:
+                    gpo_changes = self.gpo_processor.process_gpo_local_groups(
+                        gplink_str,
+                        ADUtils.get_entry_property(entry, 'distinguishedName'),
+                        self.addomain.domain
+                    )
+                    if gpo_changes:
+                        ou['GPOChanges'] = gpo_changes
+
             link_output = {
                 "ObjectIdentifier": ou['ObjectIdentifier'],
                 "ObjectType": 'OU'
             }
             self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
 
-            # If we are enumerating ACLs, we break out of the loop here
-            # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
             if acl:
                 if self.disable_pooling:
-                    # Debug mode, don't run this pooled since it hides exceptions
                     self.process_acldata(parse_binary_acl(ou, 'organizational-unit', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
                 else:
                     # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
@@ -667,6 +765,7 @@ class MembershipEnumerator(object):
                 },
                 "IsDeleted": False,
                 "IsACLProtected": False,
+                "InheritanceHashes": [],
                 "ContainedBy": None,
                 "Aces": [],
                 "ChildObjects": [],
@@ -675,14 +774,16 @@ class MembershipEnumerator(object):
             
             if with_properties:
                 container["Properties"]["description"] = ADUtils.get_entry_property(entry, 'description', '')
+                container['Properties']['objectclass'] = ADUtils.get_objectclass(entry)
                 whencreated = ADUtils.get_entry_property(entry, 'whencreated', default=0)
-                container["Properties"]["whencreated"] =  calendar.timegm(whencreated.timetuple())
-            
+                container["Properties"]["whencreated"] = calendar.timegm(whencreated.timetuple())
+
+            container['ContainedBy'] = self.get_contained_by(ADUtils.get_entry_property(entry, 'distinguishedName'))
+
             for childentry in self.addc.get_childobjects(container["Properties"]["distinguishedname"]):
                 if ADUtils.is_filtered_container_child(ADUtils.get_entry_property(childentry, 'distinguishedName')):
                     continue
                 resolved_childentry = ADUtils.resolve_ad_entry(childentry)
-                # Skip children with empty ID because it breaks ingestion
                 if not resolved_childentry['objectid']:
                     continue
                 childobject = {

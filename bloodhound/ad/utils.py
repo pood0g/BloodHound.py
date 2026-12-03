@@ -108,7 +108,8 @@ class ADUtils(object):
         4: "2008 R2",
         5: "2012",
         6: "2012 R2",
-        7: "2016"
+        7: "2016",
+        8: "2025"
     }
 
     xml_sid_rex = re.compile('<UserId>(S-[0-9\\-]+)</UserId>')
@@ -415,6 +416,92 @@ class ADUtils(object):
         elif isinstance(data, list):
             data = list(map(lambda x: repr(x) if isinstance(x, bytes) else x,data))
         return data
+
+    @staticmethod
+    def get_object_guid(entry):
+        raw = ADUtils.get_entry_property(entry, 'objectGUID', '')
+        if not raw:
+            return None
+        if isinstance(raw, str):
+            return raw.strip('{}').upper()
+        return None
+
+    @staticmethod
+    def get_objectclass(entry):
+        oc = ADUtils.get_entry_property(entry, 'objectClass', [])
+        if isinstance(oc, list):
+            return oc
+        if isinstance(oc, str):
+            return [oc]
+        return []
+
+    @staticmethod
+    def convert_nano_duration(value):
+        if value is None:
+            return None
+        try:
+            val = int(value)
+        except (TypeError, ValueError):
+            return None
+        if val == -9223372036854775808:
+            return "Forever"
+        if val >= 0:
+            return None
+        ticks = abs(val)
+        total_seconds = ticks // 10000000
+        days = total_seconds // 86400
+        hours = (total_seconds % 86400) // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
+        parts = []
+        if days > 0:
+            parts.append("%d %s" % (days, "day" if days == 1 else "days"))
+        if hours > 0:
+            parts.append("%d %s" % (hours, "hour" if hours == 1 else "hours"))
+        if minutes > 0:
+            parts.append("%d %s" % (minutes, "minute" if minutes == 1 else "minutes"))
+        if seconds > 0:
+            parts.append("%d %s" % (seconds, "second" if seconds == 1 else "seconds"))
+        return ", ".join(parts) if parts else None
+
+    @staticmethod
+    def get_groupscope(group_type):
+        if group_type is None:
+            return "Unknown"
+        try:
+            val = int(group_type)
+        except (TypeError, ValueError):
+            return "Unknown"
+        if val & 0x00000008:
+            return "Universal"
+        elif val & 0x00000004:
+            return "DomainLocal"
+        elif val & 0x00000002:
+            return "Global"
+        return "Unknown"
+
+    @staticmethod
+    def convert_encryption_types(value):
+        if value is None:
+            return None
+        try:
+            val = int(value)
+        except (TypeError, ValueError):
+            return None
+        result = []
+        if val == 0:
+            result.append("Not defined")
+        if val & 0x1:
+            result.append("DES-CBC-CRC")
+        if val & 0x2:
+            result.append("DES-CBC-MD5")
+        if val & 0x4:
+            result.append("RC4-HMAC-MD5")
+        if val & 0x8:
+            result.append("AES128-CTS-HMAC-SHA1-96")
+        if val & 0x10:
+            result.append("AES256-CTS-HMAC-SHA1-96")
+        return result
 
     @staticmethod
     def is_filtered_container(containerdn):

@@ -30,12 +30,13 @@ MAX_ENTRIES = 40000
 
 class OutputWorker(object):
     @staticmethod
-    def write_worker(result_q, computers_filename):
+    def write_worker(result_q, computers_filename, previous_entries=None):
         """
             Worker to write the results from the results_q to the given files.
+            previous_entries: list of dicts from a prior partial run to include in output.
         """
 
-      
+
         computers_out = codecs.open(computers_filename, 'w', 'utf-8')
         filenumber = 0
 
@@ -49,6 +50,18 @@ class OutputWorker(object):
         computers_out.write('{"data":[')
         num_computers = 0
         current_num_computers = 0
+
+        if previous_entries:
+            for prev in previous_entries:
+                if current_num_computers != 0:
+                    computers_out.write(',')
+                try:
+                    computers_out.write(json.dumps(prev, indent=indent_level))
+                except TypeError:
+                    computers_out.write('{}')
+                num_computers += 1
+                current_num_computers += 1
+            logging.info('Wrote %d previous computer entries to output', len(previous_entries))
 
         while True:
             obj = result_q.get()

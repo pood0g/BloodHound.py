@@ -106,12 +106,19 @@ class ADDomainTrust(object):
         # Make sure this is an int
         trust_direction = self.direction_map.get(int(self.direction))
 
+        tgt_delegation = False
+        if not self.has_flag('QUARANTINED_DOMAIN'):
+            if self.has_flag('WITHIN_FOREST') or self.has_flag('CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION'):
+                tgt_delegation = True
+
         out = {
             "TargetDomainName": self.destination_domain.upper(),
             "TargetDomainSid": self.domainsid,
             "IsTransitive": is_transitive,
             "TrustDirection": trust_direction,
             "TrustType": trusttype,
-            "SidFilteringEnabled": sid_filtering
+            "SidFilteringEnabled": sid_filtering,
+            "TGTDelegationEnabled": tgt_delegation,
+            "TrustAttributes": self.flags if self.flags is not None else 0,
         }
         return out

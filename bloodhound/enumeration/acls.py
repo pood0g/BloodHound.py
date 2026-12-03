@@ -22,6 +22,7 @@
 #
 ####################
 import logging
+import hashlib
 from multiprocessing import Pool
 from impacket.uuid import string_to_bin, bin_to_string
 from bloodhound.lib import cstruct
@@ -38,10 +39,17 @@ EXTRIGHTS_GUID_MAPPING = {
     "UserForceChangePassword": string_to_bin("00299570-246d-11d0-a768-00aa006e0529"),
     "AllowedToAct": string_to_bin("3f78c3e5-f79a-46bd-a0b8-9d18116ddc79"),
     "UserAccountRestrictionsSet": string_to_bin("4c164200-20c0-11d0-a768-00aa006e0529"),
-    "WriteGPLink": string_to_bin("f30e3bbe-9ff0-11d1-b603-0000f80367c1")
+    "WriteGPLink": string_to_bin("f30e3bbe-9ff0-11d1-b603-0000f80367c1"),
+    "Enroll": string_to_bin("0e10c968-78fb-11d2-90d4-00c04f79dc55"),
+    "ManageCA": string_to_bin("ee138383-0057-4aa6-ab1a-8403040d4175"),
+    "ManageCertificates": string_to_bin("6c54e9e1-5068-11d2-a2e9-00c04f79f83a"),
+    "WriteAltSecurityIdentities": string_to_bin("00fbf30c-91fe-11d1-aebc-0000f80367c1"),
+    "WritePublicInformation": string_to_bin("e48d0154-bcf8-11d1-8702-00c04fb96050"),
+    "PKIEnrollmentFlag": string_to_bin("d15ef7d8-f226-46db-ae79-b34e560bd12c"),
+    "PKINameFlag": string_to_bin("ea1dddc4-60ff-416e-8cc0-17cee534bce7"),
 }
 
-def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
+def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map, adminsdholder_hash=None):
     """
     Main ACL structure parse function.
     This is offloaded to subprocesses and takes the current entry and the
@@ -51,10 +59,22 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
         return entry, []
     sd = SecurityDescriptor(BytesIO(acl))
 
+    if adminsdholder_hash and entrytype in ('user', 'computer', 'group'):
+        try:
+            obj_hash = hashlib.sha256(acl).hexdigest()
+            entry['Properties']['adminsdholderprotected'] = (obj_hash == adminsdholder_hash)
+        except Exception:
+            pass
+
     # Check for protected DACL flag
     entry['IsACLProtected'] = sd.has_control(sd.PD)
-    # BloodHound wants this twice for some reason
     entry['Properties']['isaclprotected'] = sd.has_control(sd.PD)
+
+    # Track whether any ACE grants permissions to Owner Rights SID (S-1-3-4)
+    has_owner_rights_ace = False
+    has_inherited_owner_rights_ace = False
+    inheritance_hashes = []
+
     relations = []
 
     # Parse owner
@@ -64,6 +84,12 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
     if osid not in ignoresids:
         relations.append(build_relation(osid, 'Owns', inherited=False))
     for ace_object in sd.dacl.aces:
+        ace_sid = str(ace_object.acedata.sid) if hasattr(ace_object, 'acedata') and hasattr(ace_object.acedata, 'sid') else None
+        if ace_sid == 'S-1-3-4':
+            if hasattr(ace_object, 'has_flag') and ace_object.has_flag(ACE.INHERITED_ACE):
+                has_inherited_owner_rights_ace = True
+            else:
+                has_owner_rights_ace = True
         if ace_object.ace.AceType != 0x05 and ace_object.ace.AceType != 0x00:
             # These are the only two aces we care about currently
             logging.debug('Don\'t care about acetype %d', ace_object.ace.AceType)
@@ -232,8 +258,19 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
                 if entrytype == 'group':
                     relations.append(build_relation(sid, 'AddSelf', '', inherited=is_inherited))
 
-    # pprint.pprint(entry)
-        # pprint.pprint(relations)
+    entry['Properties']['doesanyacegrantownerrights'] = has_owner_rights_ace
+    entry['Properties']['doesanyinheritedacegrantownerrights'] = has_inherited_owner_rights_ace
+
+    if entrytype in ('domain', 'ou', 'organizational-unit', 'container'):
+        for ace_object in sd.dacl.aces:
+            if hasattr(ace_object, 'has_flag') and ace_object.has_flag(ACE.INHERITED_ACE):
+                try:
+                    raw = bytes([ace_object.ace.AceType, ace_object.ace.AceFlags]) + ace_object.ace.Data
+                    inheritance_hashes.append(hashlib.sha256(raw).hexdigest())
+                except Exception:
+                    pass
+        entry['InheritanceHashes'] = inheritance_hashes
+
     return entry, relations
 
 def can_write_property(ace_object, binproperty):

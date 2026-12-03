@@ -22,13 +22,14 @@
 #
 ####################
 
-import os, sys, logging, argparse, getpass, time, re, datetime
+import os, sys, logging, argparse, getpass, time, re, datetime, signal
 from zipfile import ZipFile
 from bloodhound.ad.domain import AD, ADDC
 from bloodhound.ad.authentication import ADAuthentication
 from bloodhound.enumeration.computers import ComputerEnumerator
 from bloodhound.enumeration.memberships import MembershipEnumerator
 from bloodhound.enumeration.domains import DomainEnumerator
+from bloodhound.enumeration.resume import ResumeState
 
 """
 BloodHound.py is a Python port of BloodHound, designed to run on Linux and Windows.
@@ -65,13 +66,13 @@ class BloodHound(object):
         self.ad.create_objectresolver(self.pdc)
 
 
-    def run(self, collect, num_workers=10, disable_pooling=False, timestamp="", computerfile="", cachefile=None, exclude_dcs=False, fileNamePrefix=""):
+    def run(self, collect, num_workers=10, disable_pooling=False, timestamp="", computerfile="", cachefile=None, exclude_dcs=False, fileNamePrefix="", resume_state=None):
         start_time = time.time()
         if cachefile:
             self.ad.load_cachefile(cachefile)
 
         # Check early if we should enumerate computers as well
-        do_computer_enum = any(method in collect for method in ['localadmin', 'session', 'loggedon', 'experimental', 'rdp', 'dcom', 'psremote'])
+        do_computer_enum = any(method in collect for method in ['localadmin', 'session', 'loggedon', 'experimental', 'rdp', 'dcom', 'psremote', 'smbinfo', 'webclientservice', 'ldapservices'])
 
         if 'group' in collect or 'objectprops' in collect or 'acl' in collect:
             # Fetch domains for later, computers if needed
@@ -95,11 +96,22 @@ class BloodHound(object):
         if 'trusts' in collect or 'acl' in collect or 'objectprops' in collect:
             trusts_enum = DomainEnumerator(self.ad, self.pdc)
             trusts_enum.dump_domain(collect,timestamp=timestamp,fileNamePrefix=fileNamePrefix)
+        if 'certservices' in collect:
+            from bloodhound.enumeration.certservices import CertServicesEnumerator
+            cert_enum = CertServicesEnumerator(self.ad, self.pdc, collect)
+            cert_enum.enumerate_certservices(timestamp=timestamp, fileNamePrefix=fileNamePrefix)
+        if 'site' in collect:
+            from bloodhound.enumeration.sites import SiteEnumerator
+            site_enum = SiteEnumerator(self.ad, self.pdc, collect)
+            site_enum.enumerate_sites(timestamp=timestamp, fileNamePrefix=fileNamePrefix)
         if do_computer_enum:
             # If we don't have a GC server, don't use it for deconflictation
             have_gc = len(self.ad.gcs()) > 0
-            computer_enum = ComputerEnumerator(self.ad, self.pdc, collect, do_gc_lookup=have_gc, computerfile=computerfile, exclude_dcs=exclude_dcs)
+            computer_enum = ComputerEnumerator(self.ad, self.pdc, collect, do_gc_lookup=have_gc, computerfile=computerfile, exclude_dcs=exclude_dcs, resume_state=resume_state)
             computer_enum.enumerate_computers(self.ad.computers, num_workers=num_workers, timestamp=timestamp, fileNamePrefix=fileNamePrefix)
+        if resume_state:
+            resume_state.save()
+            logging.info('Final resume state saved')
         end_time = time.time()
         minutes, seconds = divmod(int(end_time-start_time),60)
         logging.info('Done in %02dM %02dS' % (minutes, seconds))
@@ -110,12 +122,17 @@ def resolve_collection_methods(methods):
     """
     valid_methods = ['group', 'localadmin', 'session', 'trusts', 'default', 'all', 'loggedon',
                      'objectprops', 'experimental', 'acl', 'dcom', 'rdp', 'psremote', 'dconly',
-                     'container']
-    default_methods = ['group', 'localadmin', 'session', 'trusts']
-    # Similar to SharpHound, All is not really all, it excludes loggedon
-    all_methods = ['group', 'localadmin', 'session', 'trusts', 'objectprops', 'acl', 'dcom', 'rdp', 'psremote', 'container']
+                     'container', 'spntargets', 'certservices', 'site', 'localgroups',
+                     'smbinfo', 'webclientservice', 'ldapservices', 'dcregistry', 'userrights',
+                     'gpolocalgroup']
+    default_methods = ['group', 'session', 'trusts', 'acl', 'objectprops',
+                       'localadmin', 'rdp', 'dcom', 'psremote',
+                       'spntargets', 'container', 'certservices', 'site',
+                       'smbinfo', 'webclientservice', 'ldapservices',
+                       'dcregistry', 'userrights']
+    all_methods = default_methods + ['loggedon']
     # DC only, does not collect to computers
-    dconly_methods = ['group', 'trusts', 'objectprops', 'acl', 'container']
+    dconly_methods = ['acl', 'container', 'group', 'objectprops', 'trusts', 'certservices', 'site']
     if ',' in methods:
         method_list = [method.lower() for method in methods.split(',')]
         validated_methods = []
@@ -170,8 +187,10 @@ def main():
                         action='store',
                         default='Default',
                         help='Which information to collect. Supported: Group, LocalAdmin, Session, '
-                             'Trusts, Default (all previous), DCOnly (no computer connections), DCOM, RDP,'
-                             'PSRemote, LoggedOn, Container, ObjectProps, ACL, All (all except LoggedOn). '
+                             'Trusts, Default, DCOnly (no computer connections), DCOM, RDP, '
+                             'PSRemote, LoggedOn, Container, ObjectProps, ACL, SPNTargets, '
+                             'CertServices, Site, SmbInfo, WebClientService, LdapServices, '
+                             'All (Default + LoggedOn). '
                              'You can specify more than one by separating them with a comma. (default: Default)')
     parser.add_argument('-d',
                         '--domain',
@@ -271,6 +290,15 @@ def main():
                         metavar='PREFIX_NAME',
                         action='store',
                         help='String to prepend to output file names')
+    coopts.add_argument('--resume',
+                        action='store_true',
+                        help='Resume a previously interrupted collection. Reuses the timestamp '
+                             'and skips computers already collected. Requires the same '
+                             'authentication and collection options as the original run.')
+    coopts.add_argument('--statefile',
+                        action='store',
+                        default='.bloodhound-state.json',
+                        help='Path to the resume state file (default: .bloodhound-state.json)')
 
     args = parser.parse_args()
     logging.info('BloodHound.py for BloodHound Community Edition')
@@ -345,8 +373,33 @@ def main():
         else:
             auth.get_tgt()
 
-    # For adding timestamp prefix to the outputfiles 
-    timestamp = datetime.datetime.fromtimestamp(time.time()).strftime('%Y%m%d%H%M%S') + "_"
+    resume_state = None
+    if args.resume:
+        if not os.path.exists(args.statefile):
+            logging.error('Resume requested but state file %s not found. Run without --resume first.', args.statefile)
+            sys.exit(1)
+        resume_state = ResumeState(args.statefile)
+        resume_state.load()
+        timestamp = resume_state.timestamp
+        logging.info('Resuming previous collection with timestamp %s', timestamp.rstrip('_'))
+    else:
+        timestamp = datetime.datetime.fromtimestamp(time.time()).strftime('%Y%m%d%H%M%S') + "_"
+        resume_state = ResumeState(args.statefile)
+        resume_state.timestamp = timestamp
+        resume_state.file_prefix = args.outputprefix
+        resume_state.domain = args.domain
+        resume_state.collect = list(collect)
+        resume_state.save()
+
+    def _sigint_handler(signum, frame):
+        if resume_state:
+            logging.info('Interrupted! Saving resume state to %s — rerun with --resume to continue', args.statefile)
+            resume_state.save()
+        sys.exit(1)
+
+    signal.signal(signal.SIGINT, _sigint_handler)
+    signal.signal(signal.SIGTERM, _sigint_handler)
+
     bloodhound = BloodHound(ad)
     bloodhound.connect()
     bloodhound.run(collect=collect,
@@ -356,8 +409,14 @@ def main():
                    computerfile=args.computerfile,
                    cachefile=args.cachefile,
                    exclude_dcs=args.exclude_dcs,
-                   fileNamePrefix=args.outputprefix)
-    #If args --zip is true, the compress output  
+                   fileNamePrefix=args.outputprefix,
+                   resume_state=resume_state)
+
+    if resume_state:
+        resume_state.cleanup()
+        logging.debug('Cleaned up state file after successful completion')
+
+    #If args --zip is true, the compress output
     if args.zip:
         logging.info("Compressing output into " + timestamp + "bloodhound.zip")
         # Get a list of files in the current dir

@@ -86,6 +86,86 @@ class ADComputer(object):
             self.hostname = hostname
         # Group RID to name mapping
         self.groupmapping = {}
+        self.smbinfo = None
+        self.webclient_running = None
+        self.ldap_available = None
+        self.dc_registry_data = None
+        self.user_rights = []
+
+    def smb_check_signing(self):
+        if not self.addr:
+            return None
+        try:
+            from impacket.smbconnection import SMBConnection
+            conn = SMBConnection(self.hostname, self.addr, sess_port=445, timeout=5)
+            signing = conn.isSigningRequired()
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return {'SigningEnabled': signing}
+        except Exception:
+            return None
+
+    def check_webclient_running(self):
+        if not self.addr:
+            return None
+        try:
+            from impacket.smbconnection import SMBConnection
+            conn = SMBConnection(self.hostname, self.addr, sess_port=445, timeout=5)
+            conn.login('', '')
+        except Exception:
+            try:
+                from impacket.smbconnection import SMBConnection
+                conn = SMBConnection(self.hostname, self.addr, sess_port=445, timeout=5)
+                if self.ad and self.ad.auth:
+                    conn.login(self.ad.auth.username, self.ad.auth.password,
+                               domain=self.ad.auth.userdomain,
+                               lmhash=self.ad.auth.lm_hash,
+                               nthash=self.ad.auth.nt_hash)
+                else:
+                    return None
+            except Exception:
+                return None
+        try:
+            tid = conn.connectTree('IPC$')
+            try:
+                conn.openFile(tid, r'DAV RPC SERVICE', desiredAccess=0x12019f, shareMode=0x7)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return True
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return False
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return None
+
+    def check_ldap_service(self):
+        if not self.addr:
+            return None
+        import socket
+        for port in [389, 636]:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(3)
+                s.connect((self.addr, port))
+                s.close()
+                return {'Port': port, 'Available': True}
+            except Exception:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        return {'Port': 0, 'Available': False}
 
     def get_bloodhound_data(self, entry, collect, skip_acl=False):
         data = {
@@ -144,15 +224,45 @@ class ADComputer(object):
             'Aces': [],
             'HasSIDHistory': [],
             'IsDeleted': ADUtils.get_entry_property(entry, 'isDeleted', default=False),
-            'Status': None
+            'Status': None,
+            'IsSMBSigning': self.smbinfo.get('SigningEnabled') if self.smbinfo else None,
+            'SMBInfo': {
+                'Collected': 'smbinfo' in collect and not self.permanentfailure,
+                'FailureReason': None,
+                'Results': self.smbinfo
+            },
+            'LdapAvailable': {
+                'Collected': 'ldapservices' in collect and not self.permanentfailure,
+                'FailureReason': None,
+                'Results': self.ldap_available
+            },
+            'WebClientRunning': {
+                'Collected': 'webclientservice' in collect and not self.permanentfailure,
+                'FailureReason': None,
+                'Results': self.webclient_running
+            },
+            'DCRegistryData': self.dc_registry_data,
+            'UserRights': self.user_rights,
         }
 
         props = data['Properties']
-        # via the TRUSTED_FOR_DELEGATION (0x00080000) flag in UAC
-        props['unconstraineddelegation'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00080000 == 0x00080000
-        props['enabled'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 2 == 0
-        props['trustedtoauth'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x01000000 == 0x01000000
+        uac = ADUtils.get_entry_property(entry, 'userAccountControl', default=0)
+        props['unconstraineddelegation'] = uac & 0x00080000 == 0x00080000
+        props['enabled'] = uac & 2 == 0
+        props['trustedtoauth'] = uac & 0x01000000 == 0x01000000
+        props['isdc'] = uac & 0x00002000 == 0x00002000
+        props['isreadonlydc'] = uac & 0x04000000 == 0x04000000
+        props['encryptedtextpwdallowed'] = uac & 0x00000080 == 0x00000080
+        props['usedeskeyonly'] = uac & 0x00200000 == 0x00200000
+        props['logonscriptenabled'] = uac & 0x00000001 == 0x00000001
+        props['lockedout'] = uac & 0x00000010 == 0x00000010
+        props['passwordexpired'] = uac & 0x00800000 == 0x00800000
+        props['useraccountcontrol'] = uac
         props['samaccountname'] = ADUtils.get_entry_property(entry, 'sAMAccountName')
+        props['objectclass'] = ADUtils.get_objectclass(entry)
+        guid = ADUtils.get_object_guid(entry)
+        if guid:
+            props['objectguid'] = guid
 
         if 'objectprops' in collect or 'acl' in collect:
             props['haslaps'] = bool(ADUtils.get_entry_property(entry, 'ms-mcs-admpwdexpirationtime', 0) or ADUtils.get_entry_property(entry, 'mslaps-passwordexpirationtime', 0))
@@ -175,6 +285,11 @@ class ADComputer(object):
             props['whencreated'] = whencreated
             props['serviceprincipalnames'] = ADUtils.get_entry_property(entry, 'servicePrincipalName', [])
             props['description'] = ADUtils.get_entry_property(entry, 'description')
+            props['email'] = ADUtils.get_entry_property(entry, 'mail')
+            props['admincount'] = ADUtils.get_entry_property(entry, 'adminCount', 0) == 1
+            props['supportedencryptiontypes'] = ADUtils.convert_encryption_types(
+                ADUtils.get_entry_property(entry, 'msDS-SupportedEncryptionTypes', default=None)
+            )
 
             osname = ADUtils.get_entry_property(entry, 'operatingSystem')
             osservicepack = ADUtils.get_entry_property(entry, 'operatingSystemServicePack')
@@ -248,6 +363,17 @@ class ADComputer(object):
                     continue
                 if delegated['RightName'] == 'GenericAll':
                     data['AllowedToAct'].append({'ObjectIdentifier': delegated['PrincipalSID'], 'ObjectType': delegated['PrincipalType']})
+
+            # Process DumpSMSAPassword (standalone managed service accounts hosted on this computer)
+            for smsa_dn in ADUtils.get_entry_property(entry, 'msds-hostserviceaccount', []):
+                resolved = self.ad.get_dn_from_cache_or_ldap(smsa_dn)
+                if resolved:
+                    data['DumpSMSAPassword'].append(resolved)
+
+            # Resolve SID history for computers
+            if len(props.get('sidhistory', [])) > 0:
+                for historysid in props['sidhistory']:
+                    data['HasSIDHistory'].append(self.aceresolver.resolve_sid(historysid))
 
         # new local groups logic
         lgroups = {
@@ -624,8 +750,169 @@ class ADComputer(object):
 
         return registry_sessions
 
-    """
-    """
+    def rpc_get_dc_registry_data(self):
+        binding = r'ncacn_np:%s[\pipe\winreg]' % self.addr
+        dce = self.dce_rpc_connect(binding, rrp.MSRPC_UUID_RRP)
+        if dce is None:
+            time.sleep(1)
+            dce = self.dce_rpc_connect(binding, rrp.MSRPC_UUID_RRP)
+        if dce is None:
+            logging.debug('Failed opening remote registry for DC registry data on %s', self.hostname)
+            return None
+
+        result = {
+            'CertificateMappingMethods': {'Collected': False, 'Value': None, 'FailureReason': ''},
+            'StrongCertificateBindingEnforcement': {'Collected': False, 'Value': None, 'FailureReason': ''},
+            'VulnerableNetlogonSecurityDescriptor': {'Collected': False, 'Value': None, 'FailureReason': ''},
+        }
+
+        registry_keys = [
+            ('CertificateMappingMethods',
+             r'SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel',
+             'CertificateMappingMethods'),
+            ('StrongCertificateBindingEnforcement',
+             r'SYSTEM\CurrentControlSet\Services\Kdc',
+             'StrongCertificateBindingEnforcement'),
+            ('VulnerableNetlogonSecurityDescriptor',
+             r'SYSTEM\CurrentControlSet\Services\Netlogon\Parameters',
+             'VulnerableChannelAllowList'),
+        ]
+
+        try:
+            resp = rrp.hOpenLocalMachine(dce)
+            root_handle = resp['phKey']
+        except Exception as e:
+            logging.debug('Could not open HKLM on %s: %s', self.hostname, e)
+            dce.disconnect()
+            for key_name, _, _ in registry_keys:
+                result[key_name]['FailureReason'] = str(e)
+            return result
+
+        for key_name, sub_key, value_name in registry_keys:
+            try:
+                key_resp = rrp.hBaseRegOpenKey(dce, root_handle, sub_key)
+                sub_handle = key_resp['phkResult']
+                try:
+                    val_resp = rrp.hBaseRegQueryValue(dce, sub_handle, value_name)
+                    result[key_name]['Collected'] = True
+                    result[key_name]['Value'] = val_resp[1]
+                except rrp.DCERPCSessionError:
+                    result[key_name]['Collected'] = True
+                    result[key_name]['Value'] = None
+                finally:
+                    rrp.hBaseRegCloseKey(dce, sub_handle)
+            except Exception as e:
+                result[key_name]['FailureReason'] = str(e)
+
+        try:
+            rrp.hBaseRegCloseKey(dce, root_handle)
+        except Exception:
+            pass
+        dce.disconnect()
+        return result
+
+    def rpc_get_user_rights(self, is_dc=False, domain=None):
+        DESIRED_PRIVILEGES = ['SeRemoteInteractiveLogonRight']
+
+        binding = r'ncacn_np:%s[\PIPE\lsarpc]' % self.addr
+        dce = self.dce_rpc_connect(binding, lsat.MSRPC_UUID_LSAT)
+        if dce is None:
+            return []
+
+        try:
+            resp = lsad.hLsarOpenPolicy2(dce, lsat.POLICY_LOOKUP_NAMES | MAXIMUM_ALLOWED)
+        except Exception as e:
+            logging.debug('Failed to open LSA policy on %s: %s', self.hostname, e)
+            dce.disconnect()
+            return []
+
+        policy_handle = resp['PolicyHandle']
+
+        machine_sid = None
+        try:
+            resp = lsad.hLsarQueryInformationPolicy2(
+                dce, policy_handle,
+                lsad.POLICY_INFORMATION_CLASS.PolicyAccountDomainInformation)
+            machine_sid = resp['PolicyInformation']['PolicyAccountDomainInfo']['DomainSid'].formatCanonical()
+        except Exception as e:
+            logging.debug('Failed to get machine SID on %s: %s', self.hostname, e)
+
+        results = []
+        for privilege in DESIRED_PRIVILEGES:
+            priv_result = {
+                'Privilege': privilege,
+                'Collected': False,
+                'FailureReason': '',
+                'Results': [],
+                'LocalNames': [],
+            }
+            try:
+                resp = lsad.hLsarEnumerateAccountsWithUserRight(
+                    dce, policy_handle, privilege)
+                sids = []
+                for i in range(resp['EnumerationBuffer']['EntriesRead']):
+                    sid = resp['EnumerationBuffer']['Information'][i]['Sid'].formatCanonical()
+                    sids.append(sid)
+
+                resolved = []
+                for sid in sids:
+                    if sid.startswith('S-1-5-32-') or sid in ('S-1-1-0', 'S-1-5-11', 'S-1-5-7'):
+                        if is_dc:
+                            principal = self.ad.objectresolver.resolve_sid(sid, domain)
+                            if principal:
+                                entry = ADUtils.resolve_ad_entry(principal)
+                                resolved.append({
+                                    'ObjectIdentifier': sid,
+                                    'ObjectType': entry.get('type', 'Base')
+                                })
+                        else:
+                            resolved.append({
+                                'ObjectIdentifier': '%s-%s' % (self.objectsid, sid.split('-')[-1]) if machine_sid and sid.startswith(machine_sid) else sid,
+                                'ObjectType': 'Group'
+                            })
+                        continue
+
+                    if machine_sid and sid.startswith(machine_sid):
+                        rid = sid.split('-')[-1]
+                        resolved.append({
+                            'ObjectIdentifier': '%s-%s' % (self.objectsid, rid),
+                            'ObjectType': 'ADLocalGroup'
+                        })
+                        continue
+
+                    if is_dc:
+                        principal = self.ad.objectresolver.resolve_sid(sid, domain)
+                        if principal:
+                            entry = ADUtils.resolve_ad_entry(principal)
+                            resolved.append({
+                                'ObjectIdentifier': entry['objectid'],
+                                'ObjectType': entry['type']
+                            })
+                    else:
+                        principal = self.ad.objectresolver.resolve_sid(sid)
+                        if principal:
+                            entry = ADUtils.resolve_ad_entry(principal)
+                            resolved.append({
+                                'ObjectIdentifier': entry['objectid'],
+                                'ObjectType': entry['type']
+                            })
+
+                priv_result['Collected'] = True
+                priv_result['Results'] = resolved
+            except DCERPCException as e:
+                priv_result['FailureReason'] = str(e)
+            except Exception as e:
+                priv_result['FailureReason'] = str(e)
+
+            results.append(priv_result)
+
+        try:
+            lsad.hLsarClose(dce, policy_handle)
+        except Exception:
+            pass
+        dce.disconnect()
+        return results
+
     def rpc_get_domain_trusts(self):
         binding = r'ncacn_np:%s[\PIPE\netlogon]' % self.addr
 

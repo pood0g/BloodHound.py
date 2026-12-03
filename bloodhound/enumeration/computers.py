@@ -41,7 +41,7 @@ class ComputerEnumerator(MembershipEnumerator):
     This class extends the MembershipEnumerator class just to inherit the
     membership lookup functions which are also needed for computers.
     """
-    def __init__(self, addomain, addc, collect, do_gc_lookup=True, computerfile="", exclude_dcs=False):
+    def __init__(self, addomain, addc, collect, do_gc_lookup=True, computerfile="", exclude_dcs=False, resume_state=None):
         """
         Computer enumeration. Enumerates all computers in the given domain.
         Every domain enumerated will get its own instance of this class.
@@ -55,6 +55,9 @@ class ComputerEnumerator(MembershipEnumerator):
         # Store collection methods specified
         self.collect = collect
         self.exclude_dcs = exclude_dcs
+        self.resume_state = resume_state
+        self._save_lock = threading.Lock()
+        self._computers_since_save = 0
         if computerfile:
             logging.info('Limiting enumeration to FQDNs in %s', computerfile)
             with codecs.open(computerfile, 'r', 'utf-8') as cfile:
@@ -68,27 +71,31 @@ class ComputerEnumerator(MembershipEnumerator):
         """
         process_queue = queue.Queue()
 
-        result_q = queue.Queue()
-        if (fileNamePrefix != None):
-            results_worker = threading.Thread(target=OutputWorker.write_worker, args=(result_q, fileNamePrefix + '_' + timestamp + 'computers.json'))
+        if fileNamePrefix is not None:
+            computers_filename = fileNamePrefix + '_' + timestamp + 'computers.json'
         else:
-            results_worker = threading.Thread(target=OutputWorker.write_worker, args=(result_q, timestamp + 'computers.json'))
+            computers_filename = timestamp + 'computers.json'
+
+        result_q = queue.Queue()
+
+        if self.resume_state and len(self.resume_state.completed_computers) > 0:
+            from bloodhound.enumeration.resume import load_partial_computers
+            previous_entries = load_partial_computers(computers_filename)
+            logging.info('Loaded %d previously collected computer entries', len(previous_entries))
+            results_worker = threading.Thread(target=OutputWorker.write_worker, args=(result_q, computers_filename, previous_entries))
+        else:
+            results_worker = threading.Thread(target=OutputWorker.write_worker, args=(result_q, computers_filename))
+
         results_worker.daemon = True
         results_worker.start()
         logging.info('Starting computer enumeration with %d workers', num_workers)
-        if len(computers) / num_workers > 500:
-            logging.info('The workload seems to be rather large. Consider increasing the number of workers.')
-        for _ in range(0, num_workers):
-            thread = threading.Thread(target=self.work, args=(process_queue, result_q))
-            thread.daemon = True
-            thread.start()
 
+        skipped = 0
+        total = 0
+        to_enumerate = []
         for _, computer in computers.items():
             if not 'attributes' in computer:
                 continue
-
-            # if 'dNSHostName' not in computer['attributes']:
-            #     continue
 
             hostname = ADUtils.get_entry_property(computer, 'dNSHostName')
             samname = computer['attributes']['sAMAccountName']
@@ -96,7 +103,6 @@ class ComputerEnumerator(MembershipEnumerator):
                 logging.debug('Invalid computer object without hostname: %s', samname)
                 hostname = ''
 
-            # Check if filtering
             if hostname in self.blocklist:
                 logging.info('Skipping computer: %s (blocklisted)', hostname)
                 continue
@@ -104,10 +110,39 @@ class ComputerEnumerator(MembershipEnumerator):
                 logging.debug('Skipping computer: %s (not allowlisted)', hostname)
                 continue
 
-            process_queue.put((hostname, samname, computer))
+            total += 1
+            if self.resume_state and self.resume_state.is_computer_done(hostname):
+                skipped += 1
+                continue
+
+            to_enumerate.append((hostname, samname, computer))
+
+        if skipped > 0:
+            logging.info('Resuming: skipping %d already-completed computers, %d remaining', skipped, len(to_enumerate))
+
+        if len(to_enumerate) / max(num_workers, 1) > 500:
+            logging.info('The workload seems to be rather large. Consider increasing the number of workers.')
+
+        for _ in range(0, num_workers):
+            thread = threading.Thread(target=self.work, args=(process_queue, result_q))
+            thread.daemon = True
+            thread.start()
+
+        for item in to_enumerate:
+            process_queue.put(item)
+
         process_queue.join()
         result_q.put(None)
         result_q.join()
+
+    def _save_resume_state(self):
+        if not self.resume_state:
+            return
+        with self._save_lock:
+            self._computers_since_save += 1
+            if self._computers_since_save >= 10:
+                self.resume_state.save()
+                self._computers_since_save = 0
 
     def process_computer(self, hostname, samname, objectsid, entry, results_q):
         """
@@ -149,7 +184,20 @@ class ComputerEnumerator(MembershipEnumerator):
                     tasks = []
 
                 c.rpc_close()
-                # c.rpc_get_domain_trusts()
+
+                if 'smbinfo' in self.collect:
+                    c.smbinfo = c.smb_check_signing()
+                if 'webclientservice' in self.collect:
+                    c.webclient_running = c.check_webclient_running()
+                if 'ldapservices' in self.collect:
+                    c.ldap_available = c.check_ldap_service()
+                uac = ADUtils.get_entry_property(entry, 'userAccountControl', default=0)
+                is_dc = uac & 0x00002000 == 0x00002000
+                if 'dcregistry' in self.collect and is_dc:
+                    c.dc_registry_data = c.rpc_get_dc_registry_data()
+                if 'userrights' in self.collect:
+                    c.user_rights = c.rpc_get_user_rights(
+                        is_dc=is_dc, domain=self.addomain.domain)
 
                 if sessions is None:
                     sessions = []
@@ -240,7 +288,7 @@ class ComputerEnumerator(MembershipEnumerator):
                 # Process found registry sessions
                 for ses in registry_sessions:
                     c.registry_sessions.append({'ComputerSID':objectsid, 'UserSID':ses['user']})
-    
+
                 # Process Tasks
                 for taskuser in tasks:
                     c.loggedon.append({'ComputerSID':objectsid, 'UserSID':taskuser})
@@ -259,19 +307,31 @@ class ComputerEnumerator(MembershipEnumerator):
                     c.loggedon.append({'ComputerSID':objectsid, 'UserSID':user})
 
                 results_q.put(('computer', c.get_bloodhound_data(entry, self.collect)))
+                if self.resume_state and hostname:
+                    self.resume_state.mark_computer_done(hostname)
+                    self._save_resume_state()
 
 
             except DCERPCException:
                 logging.debug(traceback.format_exc())
                 logging.warning('Querying computer failed: %s', hostname)
+                if self.resume_state and hostname:
+                    self.resume_state.mark_computer_done(hostname, failed=True)
+                    self._save_resume_state()
             except Exception as e:
                 logging.error('Unhandled exception in computer %s processing: %s', hostname, str(e))
                 logging.info(traceback.format_exc())
+                if self.resume_state and hostname:
+                    self.resume_state.mark_computer_done(hostname, failed=True)
+                    self._save_resume_state()
         else:
             c.permanentfailure = True
             # Write the info we have to the file regardless
             try:
                 results_q.put(('computer', c.get_bloodhound_data(entry, self.collect)))
+                if self.resume_state and hostname:
+                    self.resume_state.mark_computer_done(hostname, failed=True)
+                    self._save_resume_state()
             except Exception as e:
                 logging.error('Unhandled exception in computer %s processing: %s', hostname, str(e))
                 logging.info(traceback.format_exc())

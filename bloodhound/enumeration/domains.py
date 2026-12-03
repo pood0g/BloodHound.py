@@ -29,6 +29,7 @@ import calendar
 from bloodhound.ad.utils import ADUtils, AceResolver
 from bloodhound.ad.trusts import ADDomainTrust
 from bloodhound.enumeration.acls import parse_binary_acl
+from bloodhound.enumeration.gpolocalgroup import GPOLocalGroupProcessor
 
 class DomainEnumerator(object):
     """
@@ -96,7 +97,7 @@ class DomainEnumerator(object):
         level_id = ADUtils.get_entry_property(domain_object, 'msds-behavior-version')
         try:
             functional_level = ADUtils.FUNCTIONAL_LEVELS[int(level_id)]
-        except KeyError:
+        except (KeyError, TypeError, ValueError):
             functional_level = 'Unknown'
 
         whencreated = ADUtils.get_entry_property(domain_object, 'whencreated', default=0)
@@ -113,6 +114,7 @@ class DomainEnumerator(object):
                 "functionallevel": functional_level,
                 "highvalue": True,
                 "isaclprotected": False,
+                "objectclass": ADUtils.get_objectclass(domain_object),
                 "collected": True,
                 'whencreated': whencreated,
                 "machineaccountquota": ADUtils.get_entry_property(domain_object, "ms-DS-MachineAccountQuota"),
@@ -121,11 +123,13 @@ class DomainEnumerator(object):
                 "pwdproperties": ADUtils.get_entry_property(domain_object, "pwdProperties"),
                 "pwdhistorylength": ADUtils.get_entry_property(domain_object, "pwdHistoryLength"),
                 "lockoutthreshold": ADUtils.get_entry_property(domain_object, "lockoutThreshold"),
-                "minpwdage": str(ADUtils.get_entry_property(domain_object, "minPwdAge")),
-                "maxpwdage": str(ADUtils.get_entry_property(domain_object, "maxPwdAge")),
-                "lockoutduration": str(ADUtils.get_entry_property(domain_object, "lockoutDuration")),
-                "lockoutobservationwindow": str(ADUtils.get_entry_property(domain_object, "lockOutObservationWindow")),
+                "minpwdage": ADUtils.convert_nano_duration(ADUtils.get_entry_property(domain_object, "minPwdAge")),
+                "maxpwdage": ADUtils.convert_nano_duration(ADUtils.get_entry_property(domain_object, "maxPwdAge")),
+                "lockoutduration": ADUtils.convert_nano_duration(ADUtils.get_entry_property(domain_object, "lockoutDuration")),
+                "lockoutobservationwindow": ADUtils.convert_nano_duration(ADUtils.get_entry_property(domain_object, "lockOutObservationWindow")),
             },
+            "ForestRootIdentifier": None,
+            "InheritanceHashes": [],
             "Trusts": [],
             "Aces": [],
             # The below is all for GPO collection, unsupported as of now.
@@ -140,6 +144,41 @@ class DomainEnumerator(object):
             },
             "IsDeleted": False,
         }
+        # Fetch DSHeuristics
+        try:
+            config_nc = self.addc.ldap.server.info.other['configurationNamingContext'][0]
+            ds_service_dn = 'CN=Directory Service,CN=Windows NT,CN=Services,%s' % config_nc
+            ds_entry = self.addc.ldap_get_single(ds_service_dn, attributes=['dSHeuristics'])
+            if ds_entry:
+                domain['Properties']['dsheuristics'] = ADUtils.get_entry_property(ds_entry, 'dSHeuristics', '')
+            else:
+                domain['Properties']['dsheuristics'] = ''
+        except Exception:
+            domain['Properties']['dsheuristics'] = ''
+
+        # Get NetBIOS name
+        try:
+            nb_entry = self.addc.get_netbios_name(ADUtils.get_entry_property(domain_object, 'distinguishedName'))
+            if nb_entry:
+                domain['Properties']['netbios'] = ADUtils.get_entry_property(nb_entry, 'nETBIOSName', '')
+        except Exception:
+            pass
+
+        # Get forest root domain SID
+        try:
+            forest_name = self.addc.ldap.server.info.other.get('rootDomainNamingContext', [None])[0]
+            if forest_name:
+                forest_entries = self.addc.search('(objectClass=domain)',
+                                                   attributes=['objectSid'],
+                                                   search_base=forest_name,
+                                                   generator=False)
+                if forest_entries and len(forest_entries) > 0:
+                    forest_sid = ADUtils.get_entry_property(forest_entries[0], 'objectSid')
+                    if forest_sid:
+                        domain['ForestRootIdentifier'] = forest_sid
+        except Exception:
+            pass
+
         if 'container' in collect:
             for childentry in self.addc.get_childobjects(ADUtils.get_entry_property(domain_object, 'distinguishedName')):
                 if ADUtils.is_filtered_container_child(ADUtils.get_entry_property(childentry, 'distinguishedName')):
@@ -176,6 +215,18 @@ class DomainEnumerator(object):
                         domain['Links'].append(link)
                     except TypeError:
                         logging.warning('Could not resolve GPO link to {0}'.format(gplink_dn))
+
+        if 'gpolocalgroup' in collect:
+            gplink_str = ADUtils.get_entry_property(domain_object, 'gPLink', '')
+            if gplink_str:
+                gpo_processor = GPOLocalGroupProcessor(self.addomain, self.addc)
+                gpo_changes = gpo_processor.process_gpo_local_groups(
+                    gplink_str,
+                    ADUtils.get_entry_property(domain_object, 'distinguishedName'),
+                    self.addomain.domain
+                )
+                if gpo_changes:
+                    domain['GPOChanges'] = gpo_changes
 
         # Single domain only
         datastruct['meta']['count'] = 1
