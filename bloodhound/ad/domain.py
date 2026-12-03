@@ -484,7 +484,9 @@ class ADDC(ADComputer):
                            'lastLogon', 'lastLogonTimestamp', 'pwdLastSet', 'mail', 'title', 'homeDirectory',
                            'description', 'userPassword', 'adminCount', 'msDS-AllowedToDelegateTo', 'sIDHistory',
                            'whencreated', 'unicodepwd', 'scriptpath', 'profilePath',
-                           'msSFU30Password', 'msDS-SupportedEncryptionTypes']
+                           'msDS-SupportedEncryptionTypes']
+            if self.ldap.server.schema and 'msSFU30Password' in self.ldap.server.schema.attribute_types:
+                properties.append('msSFU30Password')
             if 'unixuserpassword' in self.objecttype_guid_map:
                 properties.append('unixuserpassword')
         if acl:
