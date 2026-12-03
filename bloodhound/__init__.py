@@ -26,6 +26,7 @@ import os, sys, logging, argparse, getpass, time, re, datetime, signal
 from zipfile import ZipFile
 from bloodhound.ad.domain import AD, ADDC
 from bloodhound.ad.authentication import ADAuthentication
+from bloodhound.ad.utils import ADUtils
 from bloodhound.enumeration.computers import ComputerEnumerator
 from bloodhound.enumeration.memberships import MembershipEnumerator
 from bloodhound.enumeration.domains import DomainEnumerator
@@ -168,6 +169,84 @@ def resolve_collection_methods(methods):
             logging.error('Invalid collection method specified: %s', method)
             return False
 
+def _get_forest_domains(bloodhound):
+    """Query the GC for all domains in the forest via the Partitions container."""
+    domains = []
+    try:
+        config_nc = bloodhound.pdc.ldap.server.info.other.get('configurationNamingContext', [None])[0]
+        if not config_nc:
+            logging.warning('[SearchForest] Could not determine configuration naming context')
+            return domains
+        partitions_dn = 'CN=Partitions,%s' % config_nc
+        entries = bloodhound.pdc.search(
+            '(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=2))',
+            attributes=['dnsRoot', 'nETBIOSName'],
+            search_base=partitions_dn,
+            generator=False)
+        for entry in entries:
+            dns_root = ADUtils.get_entry_property(entry, 'dnsRoot', '')
+            if dns_root:
+                domains.append(dns_root.lower())
+    except Exception as e:
+        logging.warning('[SearchForest] Failed to enumerate forest domains: %s', e)
+    return domains
+
+
+def _get_trust_domains_recursive(bloodhound, ad, args):
+    """Walk domain trusts recursively starting from the current domain."""
+    enumerated = set()
+    queue = [ad.domain.lower()]
+    enumerated.add(ad.domain.lower())
+    result = []
+
+    while queue:
+        current = queue.pop(0)
+        try:
+            if current == ad.domain.lower():
+                addc = bloodhound.pdc
+            else:
+                tmp_ad = AD(auth=ad.auth, domain=current,
+                            nameserver=args.nameserver, dns_tcp=args.dns_tcp,
+                            dns_timeout=args.dns_timeout, use_ldaps=args.use_ldaps)
+                tmp_ad.dns_resolve(domain=current, options=args)
+                if len(tmp_ad.dcs()) == 0:
+                    continue
+                pdc = tmp_ad.dcs()[0]
+                addc = ADDC(pdc, tmp_ad)
+                addc.ldap_connect()
+
+            for entry in addc.get_trusts():
+                trust_name = ADUtils.get_entry_property(entry, 'name', '').lower()
+                if trust_name and trust_name not in enumerated:
+                    enumerated.add(trust_name)
+                    result.append(trust_name)
+                    queue.append(trust_name)
+                    logging.debug('[RecurseDomains] Discovered trusted domain: %s', trust_name)
+        except Exception as e:
+            logging.warning('[RecurseDomains] Failed to enumerate trusts for %s: %s', current, e)
+
+    return result
+
+
+def _get_extra_domains(bloodhound, ad, args, search_forest=False, recurse_domains=False):
+    """Build the list of additional domains to enumerate."""
+    current = ad.domain.lower()
+
+    if search_forest:
+        all_domains = _get_forest_domains(bloodhound)
+        extra = [d for d in all_domains if d != current]
+        logging.info('[SearchForest] Found %d domain(s) in forest: %s',
+                     len(all_domains), ', '.join(all_domains) if all_domains else 'none')
+    elif recurse_domains:
+        extra = _get_trust_domains_recursive(bloodhound, ad, args)
+        logging.info('[RecurseDomains] Found %d additional trusted domain(s): %s',
+                     len(extra), ', '.join(extra) if extra else 'none')
+    else:
+        extra = []
+
+    return extra
+
+
 def main():
 #    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 
@@ -299,6 +378,17 @@ def main():
                         action='store',
                         default='.bloodhound-state.json',
                         help='Path to the resume state file (default: .bloodhound-state.json)')
+    coopts.add_argument('--stealth',
+                        action='store_true',
+                        help='Stealth collection: avoid connecting to member hosts. '
+                             'Removes LocalAdmin, RDP, DCOM, PSRemote, LoggedOn, '
+                             'DCRegistry, CARegistry and replaces with GPOLocalGroup.')
+    coopts.add_argument('-s', '--searchforest',
+                        action='store_true',
+                        help='Search all domains in the forest')
+    coopts.add_argument('--recursedomains',
+                        action='store_true',
+                        help='Recurse domain trusts to enumerate all trusted domains')
 
     args = parser.parse_args()
     logging.info('BloodHound.py for BloodHound Community Edition')
@@ -337,10 +427,28 @@ def main():
             auth = ADAuthentication(username=args.username, password=args.password, domain=args.domain, auth_method=args.auth_method, ldaps_legacy_tls=args.ldaps_legacy_tls)
 
     ad = AD(auth=auth, domain=args.domain, nameserver=args.nameserver, dns_tcp=args.dns_tcp, dns_timeout=args.dns_timeout, use_ldaps=args.use_ldaps)
+    if args.searchforest and args.recursedomains:
+        logging.error('--searchforest and --recursedomains are mutually exclusive')
+        sys.exit(1)
+
     # Resolve collection methods
     collect = resolve_collection_methods(args.collectionmethod)
     if not collect:
         return
+
+    if args.stealth:
+        stealth_remove = {'localadmin', 'rdp', 'dcom', 'psremote', 'loggedon',
+                          'dcregistry', 'caregistry', 'smbinfo', 'webclientservice',
+                          'ldapservices', 'userrights'}
+        removed = collect & stealth_remove
+        had_localgroup = bool(removed & {'localadmin', 'rdp', 'dcom', 'psremote'})
+        collect -= stealth_remove
+        if removed:
+            logging.info('[Stealth] Removed collection methods: %s', ', '.join(sorted(removed)))
+        if had_localgroup:
+            collect.add('gpolocalgroup')
+            logging.info('[Stealth] Added GPOLocalGroup collection')
+
     logging.debug('Resolved collection methods: %s', ', '.join(list(collect)))
 
     logging.debug('Using DNS to retrieve domain information')
@@ -402,6 +510,16 @@ def main():
 
     bloodhound = BloodHound(ad)
     bloodhound.connect()
+
+    if args.searchforest or args.recursedomains:
+        logging.warning('Cross-domain enumeration may result in reduced data quality')
+        extra_domains = _get_extra_domains(
+            bloodhound, ad, args,
+            search_forest=args.searchforest,
+            recurse_domains=args.recursedomains)
+    else:
+        extra_domains = []
+
     bloodhound.run(collect=collect,
                    num_workers=args.workers,
                    disable_pooling=args.disable_pooling,
@@ -411,6 +529,34 @@ def main():
                    exclude_dcs=args.exclude_dcs,
                    fileNamePrefix=args.outputprefix,
                    resume_state=resume_state)
+
+    for domain_name in extra_domains:
+        logging.info('Enumerating additional domain: %s', domain_name)
+        try:
+            extra_ad = AD(auth=auth, domain=domain_name,
+                          nameserver=args.nameserver, dns_tcp=args.dns_tcp,
+                          dns_timeout=args.dns_timeout, use_ldaps=args.use_ldaps)
+            extra_ad.dns_resolve(domain=domain_name, options=args)
+            if len(extra_ad.dcs()) == 0:
+                logging.warning('Could not find DC for domain %s, skipping', domain_name)
+                continue
+            if args.auth_method in ('auto', 'kerberos') and not args.kerberos:
+                auth.get_tgt()
+            extra_bh = BloodHound(extra_ad)
+            extra_bh.connect()
+            prefix = args.outputprefix or ''
+            domain_prefix = '%s%s_' % (prefix + '_' if prefix else '', domain_name.replace('.', '_'))
+            extra_bh.run(collect=collect,
+                         num_workers=args.workers,
+                         disable_pooling=args.disable_pooling,
+                         timestamp=timestamp,
+                         computerfile=args.computerfile,
+                         cachefile=None,
+                         exclude_dcs=args.exclude_dcs,
+                         fileNamePrefix=domain_prefix)
+        except Exception as e:
+            logging.warning('Failed to enumerate domain %s: %s', domain_name, e)
+            continue
 
     if resume_state:
         resume_state.cleanup()

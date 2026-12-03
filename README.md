@@ -7,6 +7,8 @@ BloodHound.py is a Python based ingestor for [BloodHound](https://github.com/Blo
 
 The code in this branch is **only compatible with BloodHound CE**.
 
+> **⚠️ WARNING: This branch is completely untested against a live environment. Use at your own risk.** The code has been written to match SharpHound CE's behavior but has not been validated in production. Expect bugs, missing edge cases, and potential data quality issues. If you encounter problems, please open an issue.
+
 ## What's new in this branch
 
 This branch (`bloodhound-ce-claude`) brings BloodHound.py to near-full parity with SharpHound CE. The following features have been added:
@@ -32,6 +34,13 @@ This branch (`bloodhound-ce-claude`) brings BloodHound.py to near-full parity wi
 - Expanded computer properties: `email`, `admincount`, `DumpSMSAPassword`, `HasSIDHistory`
 - Expanded group properties: `groupscope`, `sidhistory`
 - Expanded domain properties: `dsheuristics`, `netbios`, human-readable password policy durations
+
+### Cross-domain enumeration
+- **`--searchforest`** (`-s`) — Enumerate all domains in the AD forest (queries the Partitions container for all crossRef objects)
+- **`--recursedomains`** — Recursively follow domain trusts to discover and enumerate all trusted domains
+
+### Stealth mode
+- **`--stealth`** — Avoids connecting to member hosts. Removes LocalAdmin, RDP, DCOM, PSRemote, LoggedOn, DCRegistry, SMBInfo, WebClientService, LdapServices, UserRights and replaces local group collection with GPOLocalGroup (infers membership from SYSVOL GPO files instead)
 
 ### Resume support
 - Use `--resume` to resume an interrupted computer enumeration from where it left off
