@@ -427,6 +427,19 @@ class ADUtils(object):
         return None
 
     @staticmethod
+    def dn_get_parent(dn):
+        """Strip the first RDN component from a DN, respecting escaped commas."""
+        i = 0
+        while i < len(dn):
+            if dn[i] == '\\':
+                i += 2
+                continue
+            if dn[i] == ',':
+                return dn[i+1:]
+            i += 1
+        return None
+
+    @staticmethod
     def get_objectclass(entry):
         oc = ADUtils.get_entry_property(entry, 'objectClass', [])
         if isinstance(oc, list):

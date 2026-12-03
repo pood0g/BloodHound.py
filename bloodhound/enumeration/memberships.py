@@ -77,10 +77,9 @@ class MembershipEnumerator(object):
     def get_contained_by(self, dn):
         if not dn:
             return None
-        parts = dn.split(',', 1)
-        if len(parts) < 2:
+        parent_dn = ADUtils.dn_get_parent(dn)
+        if not parent_dn:
             return None
-        parent_dn = parts[1]
         resolved = self.addomain.get_dn_from_cache_or_ldap(parent_dn)
         if resolved:
             return resolved

@@ -18,10 +18,9 @@ class SiteEnumerator(object):
     def _get_contained_by(self, dn):
         if not dn:
             return None
-        parts = dn.split(',', 1)
-        if len(parts) < 2:
+        parent_dn = ADUtils.dn_get_parent(dn)
+        if not parent_dn:
             return None
-        parent_dn = parts[1]
         resolved = self.addomain.get_dn_from_cache_or_ldap(parent_dn)
         if resolved:
             return resolved
@@ -39,8 +38,8 @@ class SiteEnumerator(object):
 
     @staticmethod
     def _remove_dn_prefix(dn):
-        parts = dn.split(',', 1)
-        return parts[1] if len(parts) > 1 else dn
+        parent = ADUtils.dn_get_parent(dn)
+        return parent if parent else dn
 
     def enumerate_sites(self, timestamp="", fileNamePrefix=""):
         self._enumerate_sites(timestamp, fileNamePrefix)
