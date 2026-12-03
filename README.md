@@ -41,17 +41,15 @@ This branch (`bloodhound-ce-claude`) brings BloodHound.py to near-full parity wi
 ### BloodHound CE (this branch)
 Install from this branch:
 ```bash
-git clone https://github.com/dirkjanm/BloodHound.py
+git clone -b bloodhound-ce-claude https://github.com/pood0g/BloodHound.py
 cd BloodHound.py
-git checkout bloodhound-ce-claude
 pip install .
 ```
 
 Or install into a virtual environment (recommended):
 ```bash
-git clone https://github.com/dirkjanm/BloodHound.py
+git clone -b bloodhound-ce-claude https://github.com/pood0g/BloodHound.py
 cd BloodHound.py
-git checkout bloodhound-ce-claude
 python3 -m venv venv
 source venv/bin/activate
 pip install .
@@ -59,7 +57,7 @@ pip install .
 
 Or using pipx directly from git:
 ```bash
-pipx install git+https://github.com/dirkjanm/BloodHound.py@bloodhound-ce-claude
+pipx install git+https://github.com/pood0g/BloodHound.py@bloodhound-ce-claude
 ```
 
 The installation will add a command line tool `bloodhound-ce-python` to your PATH.
